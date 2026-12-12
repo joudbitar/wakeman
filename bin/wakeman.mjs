@@ -42,8 +42,8 @@ import { makeStyler, makeSpinner, columnize, frameworkTally, paintLogo } from '.
 import { CANCEL_EXIT } from '../lib/picker.mjs';
 import {
   RegistryError, readRegistry, writeRegistry, addEntry, removeEntry, setEnabled,
-  setPort, renameEntry, pickPort, sanitizeHost, expandTilde, detectOne, startCmdFor,
-  DETECTOR_EVIDENCE,
+  setPort, renameEntry, sanitizeHost, expandTilde, detectOne, startCmdFor,
+  DETECTOR_EVIDENCE, assertPortFree, isUp,
 } from '../lib/registry-cli.mjs';
 import { nodeTooOld, protectedRoot, isToolStub, whichOn, stableNode } from '../lib/macos.mjs';
 import { unitPathFor, systemdUsable, systemdRequirementLine, bindCapState, setcapArgs, setcapCommand, linuxNode, PORT_START_COMMAND } from '../lib/linux.mjs';
@@ -1214,14 +1214,6 @@ async function cmdAdd({ flags, rest }) {
   const reg = fs.existsSync(configPath) ? readRegistry(configPath) : { projects: [] };
   const known = reg.projects.find((p) => p.dir === dir) || null;
 
-  // The port has to be settled BEFORE the start command: rails and django
-  // ignore the injected PORT, so their command carries the number.
-  let port;
-  if (portFlag !== undefined && portFlag !== true) port = Number(portFlag);
-  else if (det && det.fixedPort) port = det.fixedPort;
-  else if (known) port = known.port;
-  else port = await pickPort(reg);
-
   // Re-adding a folder updates its entry in place, so this is also a port
   // change and a rename. Remember what it was: a running server under the old
   // host or on the old port has to be stopped, or the daemon proxies to a port
@@ -1230,15 +1222,23 @@ async function cmdAdd({ flags, rest }) {
   const wasHost = known ? known.host : null;
   const wasPort = known ? known.port : null;
 
-  const startCmd = det ? startCmdFor(det, port) : String(cmdFlag).trim();
-  const { entry, updated } = await addEntry(reg, {
+  // Undefined leaves the port to addEntry: the one this folder already has, or
+  // a free one from the pool.
+  let port;
+  if (portFlag !== undefined && portFlag !== true) port = Number(portFlag);
+  else if (det && det.fixedPort) port = det.fixedPort;
+
+  const { entry, updated, movedFrom } = await addEntry(reg, {
     host,
     dir,
-    startCmd,
+    // Rails and django ignore the injected PORT, so their command carries the
+    // number and has to be written after the port is settled.
+    startCmd: det ? (p) => startCmdFor(det, p) : String(cmdFlag).trim(),
     port,
     framework: det ? det.framework : 'node',
     parked,
     fixedPort: det && det.fixedPort,
+    isRunning: async (name) => isUp(((await findDaemon())?.status.projects || []).find((p) => p.host === name)),
   });
   if (wasHost !== null && (wasHost !== entry.host || wasPort !== entry.port)) {
     await stopIfRunning(wasHost);
@@ -1248,6 +1248,7 @@ async function cmdAdd({ flags, rest }) {
   const live = await findDaemon();
   out();
   out(`  ${updated ? 'updated' : 'registered'} ${bold(entry.host)} ${dim(`:${entry.port}`)}`);
+  if (movedFrom) out(`    ${dim(`port ${movedFrom} is held by another process, so this moved to ${entry.port}`)}`);
   out(`    ${dim('dir')}    ${tilde(entry.dir)}`);
   out(`    ${dim('start')}  ${entry.startCmd}`);
   if (entry.enabled === false) {
@@ -1297,6 +1298,7 @@ async function cmdPort(host, value) {
   }
   const reg = loadRegistry();
   const entry = setPort(reg, host, value);
+  await assertPortFree(entry.port, entry.dir);
   writeRegistry(configPath, reg);
   process.stdout.write(`  ${host} now starts on :${entry.port}.\n`);
   return 0;

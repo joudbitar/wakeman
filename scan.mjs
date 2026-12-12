@@ -20,6 +20,7 @@ import { protectedRoot, isAccessDenied } from './lib/macos.mjs';
 import { makeStyler, frameworkChip, chipWidth } from './lib/ui.mjs';
 import { runPicker } from './lib/picker.mjs';
 import { STATIC_PLACEHOLDER } from './lib/registry-cli.mjs';
+import { unusablePoolPorts } from './lib/ports.mjs';
 
 const HOME = os.homedir();
 // Self-locate: the registry lives next to this script (project root) by default,
@@ -260,14 +261,20 @@ function startCmdFor(c, port) {
 //    (never RESERVED_HOST), preserve port/enabled/startCmd for known hosts,
 //    fresh ports only for new hosts, and carry over hand-added entries whose
 //    directory still exists. The merge itself is pure (lib/registry.mjs); we
-//    inject the framework-aware helpers and the fs existence check.
+//    inject the framework-aware helpers, the fs existence check, and the pool
+//    ports something is already listening on.
 // ---------------------------------------------------------------------------
+const claimed = new Set([
+  ...(existing && Array.isArray(existing.projects) ? existing.projects : []).map((p) => p && p.port),
+  ...rows.map((c) => c.fixedPort),
+]);
 const projects = mergeRegistry({
   existing,
   candidates: rows,
   reservedHost: RESERVED_HOST,
   poolStart: POOL_START,
   poolStep: POOL_STEP,
+  unusable: await unusablePoolPorts({ claimed, need: rows.length, start: POOL_START, step: POOL_STEP }),
   startCmdFor,
   sanitizeHost,
   dirExists: existsSync,

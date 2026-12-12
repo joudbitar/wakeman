@@ -329,7 +329,7 @@ test('add errors land inline: missing folder, taken name, port already in use', 
   });
   squatter.close();
   assert.equal(inUse.status, 409);
-  assert.equal(inUse.json.reason, `port ${busyPort} is in use right now`);
+  assert.match(inUse.json.reason, new RegExp(`^port ${busyPort} is in use right now by .*pid ${process.pid}\\b`), 'and it names the holder');
 
   assert.equal(entryFor('ghost'), null);
   assert.equal(entryFor('busy'), null);
@@ -451,7 +451,7 @@ test('set refuses a port something else is listening on', async () => {
   const res = await post('/__wakeman/set/parked', { body: { port: busyPort } });
   squatter.close();
   assert.equal(res.status, 409);
-  assert.equal(res.json.reason, `port ${busyPort} is in use right now`);
+  assert.match(res.json.reason, new RegExp(`^port ${busyPort} is in use right now by .*pid ${process.pid}\\b`), 'and it names the holder');
 });
 
 // --- restart -------------------------------------------------------------------
