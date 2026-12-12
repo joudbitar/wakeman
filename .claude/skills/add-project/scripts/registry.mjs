@@ -10,7 +10,8 @@
 // The daemon watches the registry file and hot-reloads on write, so `add`
 // IS the deployment. `verify` polls the URL through the front door until the
 // project answers 200 (503 means the daemon is cold-starting it — keep
-// waiting). Exit codes: 0 ok, 1 validation/registry error, 2 verify timeout.
+// waiting). Exit codes: 0 ok, 1 validation/registry error, 2 verify timeout,
+// 3 verify found another process on the project's port.
 //
 // The implementation is lib/registry-cli.mjs, the same module `wakeman add`
 // and the dashboard write through, so the skill and the CLI cannot drift.

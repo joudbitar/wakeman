@@ -45,11 +45,14 @@ the registry file, so `add` is the whole deployment — no restart, no signal.
    Per-ecosystem commands: [PORTS.md](PORTS.md).
 3. **Register.** `scripts/registry.mjs add` as above. Hosts are lowercase
    `a-z0-9-`, unique, never `wakeman`; dirs are absolute. The script picks
-   the port unless you pass `--port`.
+   the port unless you pass `--port`, and refuses a `--port` another process
+   is on, naming the process.
 4. **Verify.** `scripts/registry.mjs verify --host <host>` polls through the
    front door for up to two minutes; a 503 meanwhile is the cold-start page,
    not a failure. On timeout, read `<state-dir>/logs/<host>.log` (the
-   server's own output), fix the startCmd, and re-verify.
+   server's own output), fix the startCmd, and re-verify. Exit code 3 means
+   another process has the project's port: run `add` again without `--port`
+   to move it to a free one.
 5. **Leave it clean.** If it cannot be made to work,
    `scripts/registry.mjs remove --host <host>` rather than leaving a broken
    URL, and tell the user what evidence was missing.
@@ -64,7 +67,7 @@ the registry file, so `add` is the whole deployment — no restart, no signal.
   enabled for known hosts, and keeps hand-added entries whose directory
   still exists.
 - URLs are portless when the daemon holds :80; on a fallback run they carry
-  the port the daemon printed at startup. `verify` tries both.
+  the port the daemon printed at startup. `verify` finds the one in use.
 - Thirty minutes idle and the project's whole process tree is killed; the
   URL stays and the next visit restarts it. Nothing is ever written into
   the project directory.

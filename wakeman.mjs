@@ -19,7 +19,7 @@ import { decideBindFallback, formatProjectUrl } from './lib/bind.mjs';
 // project hosts, this one completes a handshake on the control plane.
 import { handleUpgrade as wsAccept, isWebSocketUpgrade } from './lib/ws.mjs';
 import { protectedRoot, isAccessDenied, isToolStub, whichOn } from './lib/macos.mjs';
-import { listenerPid, processCwd } from './lib/procnet.mjs';
+import { pidOnPort, pidCwd, sameDir } from './lib/ports.mjs';
 // Every registry WRITE in this file goes through these, because the dashboard
 // and the `wakeman add/remove/enable/disable/port/rename` subcommands must not
 // drift: one module owns what a valid entry is, and the daemon only decides
@@ -36,7 +36,8 @@ import {
   readRegistry,
   writeRegistry,
   pickPort,
-  portListening,
+  assertPortFree,
+  isUp,
   sanitizeHost,
   expandTilde,
   detectOne,
@@ -304,6 +305,8 @@ function getRuntime(host) {
     // 'conflict'. phase is derived
     // from `state` by phaseLabel(); we keep a slot but state is truth.
     // conflictDir holds the foreign cwd when a port-conflict is detected on adopt.
+    // conflictHeld is the { port, pid, checkedAt } that conflict was about, so
+    // recheckConflict() can tell when it no longer holds.
     // installFailed remembers a dependency install that already failed on this
     // record, so a reload does not pay installTimeoutMs again (see ensureUp).
     // adoptedPid is the pid that held the port when we ADOPTED it (owned=false);
@@ -317,7 +320,7 @@ function getRuntime(host) {
     // stopSeq counts deliberate stops. ensureUp reads it before it spawns and
     // again if the bring-up fails: a different value means WE killed the child,
     // so the failure is the stop, not something to paint red (see ensureUp).
-    r = { state: 'stopped', owned: false, child: null, pid: null, startPromise: null, upstreamHost: null, lastError: null, phase: null, conflictDir: null, installFailed: null, adoptedPid: null, verifiedAt: 0, pty: null, stopSeq: 0 };
+    r = { state: 'stopped', owned: false, child: null, pid: null, startPromise: null, upstreamHost: null, lastError: null, phase: null, conflictDir: null, conflictHeld: null, installFailed: null, adoptedPid: null, verifiedAt: 0, pty: null, stopSeq: 0 };
     runtime.set(host, r);
   }
   return r;
@@ -465,6 +468,8 @@ function loadConfig(reason) {
   };
   config = next;
   log(`config: loaded ${config.projects.length} project(s) from ${CONFIG_PATH}${reason ? ` (${reason})` : ''}`);
+  // A conflict is about the old port; a project that just moved is done with it.
+  recheckConflicts();
   return true;
 }
 
@@ -624,56 +629,12 @@ async function probePort(port, timeoutMs = 300) {
   }
 }
 
-// Resolve the PID of the process LISTENing on `port`: lsof on macOS, /proc on
-// Linux, where minimal installs ship no lsof. Returns a positive number, or
-// null when it cannot be determined (lsof missing/ENOENT, non-zero exit,
-// timeout, or unparseable output). NEVER throws.
-function defaultResolveListenerPid(port) {
-  if (process.platform === 'linux') return listenerPid(port);
-  try {
-    const out = execFileSync('lsof', ['-nP', '-iTCP:' + port, '-sTCP:LISTEN', '-Fpn'], {
-      encoding: 'utf8',
-      timeout: 2000,
-    });
-    // -F output is one field per line; a `p<pid>` line starts each process
-    // record. A listener may show multiple fds but the same pid repeats — take
-    // the first.
-    for (const line of out.split('\n')) {
-      if (line[0] === 'p') {
-        const pid = Number(line.slice(1).trim());
-        return Number.isFinite(pid) && pid > 0 ? pid : null;
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 // Resolve the working directory of the process LISTENing on `port`. Returns
 // the cwd string, or null for "unknown" — ensureUp degrades to the legacy
-// adopt instead of blocking, and freePort refuses to kill. NEVER throws. Two
-// -F (field) queries: the listening PID first, then that PID's cwd descriptor.
+// adopt instead of blocking, and freePort refuses to kill. NEVER throws.
 function defaultResolvePidCwd(port) {
-  const pid = defaultResolveListenerPid(port);
-  if (!pid) return null;
-  if (process.platform === 'linux') return processCwd(pid);
-  try {
-    const out = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
-      encoding: 'utf8',
-      timeout: 2000,
-    });
-    // The `n<path>` line carries the cwd path for the cwd fd.
-    for (const line of out.split('\n')) {
-      if (line[0] === 'n') {
-        const p = line.slice(1).trim();
-        return p || null;
-      }
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  const pid = pidOnPort(port);
+  return pid ? pidCwd(pid) : null;
 }
 
 // Mutable binding so the bundled self-test can swap in a fake resolver (same
@@ -686,9 +647,9 @@ function __setResolvePidCwd(fn) {
 
 // Same swap points for freePort: the listener-pid lookup and the kill itself,
 // so a test can prove the guards without lsof and without signalling anything.
-let resolveListenerPid = defaultResolveListenerPid;
+let resolveListenerPid = pidOnPort;
 function __setResolveListenerPid(fn) {
-  resolveListenerPid = typeof fn === 'function' ? fn : defaultResolveListenerPid;
+  resolveListenerPid = typeof fn === 'function' ? fn : pidOnPort;
 }
 // Bare pid, no process group: the foreigner's group is unknown and could
 // contain a shell or editor that must not be touched.
@@ -764,30 +725,6 @@ function verifyAdoptedUpstream(project, r) {
   r.conflictDir = null;
   clearAdoption(r);
   return false;
-}
-
-// True if two directory paths refer to the same directory. Resolves both (so
-// trailing-slash / `.` segments don't matter) and, best-effort, dereferences
-// symlinks — lsof reports the real path, but project.dir may be a symlink, so a
-// plain string compare would wrongly flag a legitimate manual server.
-function sameDir(a, b) {
-  if (!a || !b) return false;
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
-  if (ra === rb) return true;
-  let realA = ra;
-  let realB = rb;
-  try {
-    realA = fs.realpathSync(ra);
-  } catch {
-    /* path may not exist locally (e.g. lsof's view); fall back to resolved */
-  }
-  try {
-    realB = fs.realpathSync(rb);
-  } catch {
-    /* ignore */
-  }
-  return realA === realB;
 }
 
 // Poll until SOME loopback family accepts a connection or we time out. Resolves
@@ -1543,6 +1480,7 @@ async function ensureUp(project) {
       r.upstreamHost = null;
       clearAdoption(r);
       r.conflictDir = cwd; // remember foreign cwd for status/dashboard detail
+      r.conflictHeld = { port: project.port, pid: listenerPid, checkedAt: Date.now() };
       r.lastError = { code: 'PORT_CONFLICT', kind: 'conflict', message: `port ${project.port} is held by a process in ${cwd}`, at: Date.now(), port: project.port, conflictDir: cwd };
       const e = new Error('portConflict');
       e.code = 'PORT_CONFLICT';
@@ -1928,6 +1866,61 @@ function stop(host, reason = 'manual') {
   return { ok: true };
 }
 
+// Put a conflicted record back to plain 'stopped', so the next visit runs an
+// ordinary bring-up.
+function clearConflict(r) {
+  r.state = 'stopped';
+  r.owned = false;
+  r.child = null;
+  r.pid = null;
+  r.upstreamHost = null;
+  r.conflictDir = null;
+  r.conflictHeld = null;
+  // The conflict is over, so its lastError must go with it. Left standing it
+  // reads as a terminal failure (stopped + lastError), which handleRequest
+  // never re-kicks: the page's "Free port and open" reloaded into a stuck
+  // "failed to start" instead of the wake page.
+  if (r.lastError && r.lastError.kind === 'conflict') r.lastError = null;
+  clearAdoption(r);
+}
+
+// A conflict is a statement about one process on one port, and it stops being
+// true without anyone telling the daemon: the registry gives the project another
+// port, the process exits, or a different one takes the port over. Clears the
+// record when any of those happened. Runs on every visit to a conflicted
+// project, and on the reaper's tick so the dashboard notices with nobody
+// visiting.
+//
+// Cost: a conflict that stands is one loopback connect per visit, plus one lsof
+// at most every ADOPT_VERIFY_TTL_MS.
+async function recheckConflict(project, r) {
+  if (r.state !== 'conflict' || r.startPromise) return;
+  const held = r.conflictHeld;
+  let why = null;
+  if (held && held.port !== project.port) {
+    why = `the project moved from port ${held.port} to ${project.port}`;
+  } else if (!(await probePort(project.port, 300))) {
+    why = `port ${project.port} is free`;
+  } else if (held && held.pid && Date.now() - held.checkedAt >= ADOPT_VERIFY_TTL_MS) {
+    held.checkedAt = Date.now();
+    // No pid is lsof failing, since the port did answer. That proves nothing,
+    // and a bring-up that cannot see the holder would adopt it.
+    const pid = resolveListenerPid(project.port);
+    if (pid && pid !== held.pid) why = `port ${project.port} went from pid ${held.pid} to ${pid}`;
+  }
+  // Another request may have cleared it and started a bring-up during the probe.
+  if (!why || r.state !== 'conflict' || r.startPromise) return;
+  log(`conflict-over: ${project.host} ${why}`);
+  clearConflict(r);
+}
+
+function recheckConflicts() {
+  return Promise.all(config.projects.map((p) => {
+    const r = p && runtime.get(p.host);
+    return r && r.state === 'conflict' ? recheckConflict(p, r) : null;
+  }));
+}
+
 // Free a project's port by stopping the FOREIGN process squatting it — the
 // conflict page's call to action. Every check runs at action time against the
 // live listener, never against the remembered conflict record: a conflict page
@@ -1950,20 +1943,7 @@ async function freePort(project, r) {
     return { ok: true, freed: false, reason: 'already running' };
   }
   const host = project.host;
-  const clear = () => {
-    r.state = 'stopped';
-    r.owned = false;
-    r.child = null;
-    r.pid = null;
-    r.upstreamHost = null;
-    r.conflictDir = null;
-    // The conflict is over, so its lastError must go with it. Left standing it
-    // reads as a terminal failure (stopped + lastError), which handleRequest
-    // never re-kicks: the page's "Free port and open" reloaded into a stuck
-    // "failed to start" instead of the wake page.
-    if (r.lastError && r.lastError.kind === 'conflict') r.lastError = null;
-    clearAdoption(r);
-  };
+  const clear = () => clearConflict(r);
   if (!(await probePort(project.port, 300))) {
     clear();
     return { ok: true, freed: false, reason: 'nothing listening' };
@@ -2579,7 +2559,7 @@ async function editRegistry(reason, mutate) {
 // 409 (the request was well formed, the value is taken); everything else is a
 // 400 the user can retype.
 function sendRegistryError(res, err) {
-  const status = /already (registered|claimed)|is taken|is reserved/.test(err.message) ? 409 : 400;
+  const status = /already (registered|claimed)|is taken|is reserved|is in use/.test(err.message) ? 409 : 400;
   return sendJson(res, status, { ok: false, reason: err.message });
 }
 
@@ -2729,13 +2709,6 @@ async function handleEditControl(req, res, url) {
       // The registry this folder may already have an entry in, remembered
       // before the write so we can tell a re-add from a first add.
       const before = config.projects.find((p) => p.dir === dir) || null;
-      // A port no entry claims can still be busy right now. addEntry cannot see
-      // that, and finding out at the first request would be a conflict page
-      // instead of an inline error next to the field.
-      if (wantPort !== null && (!before || before.port !== wantPort) && (await portListening(wantPort))) {
-        sendJson(res, 409, { ok: false, reason: `port ${wantPort} is in use right now` });
-        return true;
-      }
       const det = body.framework ? null : detectOne(dir);
       const { entry, updated } = await editRegistry('control:add', (reg) => addEntry(reg, {
         host,
@@ -2744,6 +2717,7 @@ async function handleEditControl(req, res, url) {
         port: wantPort === null ? undefined : wantPort,
         framework: body.framework ? String(body.framework) : (det && det.framework) || 'node',
         parked: Boolean(body.parked),
+        isRunning: async (name) => isUp(runtime.get(name)),
       }));
       // Re-adding a folder that moved port or name leaves the old server
       // listening where nothing routes to it. Stop it; the next request cold
@@ -2876,10 +2850,7 @@ async function handleEditControl(req, res, url) {
           sendJson(res, 409, { ok: false, reason: `${host} is running; stop it first` });
           return true;
         }
-        if (await portListening(Number(body.port))) {
-          sendJson(res, 409, { ok: false, reason: `port ${body.port} is in use right now` });
-          return true;
-        }
+        await assertPortFree(body.port, project.dir);
       }
       // Port first: setStartCmd expands a <port> placeholder against the
       // entry's port, which must already be the new one.
@@ -4602,8 +4573,11 @@ async function handleRequest(req, res) {
   }
 
   // A prior bring-up found the port held by a foreign process (cwd mismatch).
-  // A conflict is TERMINAL, not transient — never proxy to the foreigner and
-  // never tell the client to retry. Surface it as a 502 straight away.
+  // Never proxy to the foreigner and never tell the client to retry: while that
+  // process is there, this is a 502 straight away. Once it is gone, or the
+  // project has moved to another port, the record clears and this request wakes
+  // the project like any other.
+  if (r.state === 'conflict') await recheckConflict(project, r);
   if (r.state === 'conflict') {
     return sendConflict(req, res, project, r, isControlAuthorized(req));
   }
@@ -4983,6 +4957,7 @@ if (RUN_AS_MAIN) {
   // WAKEMAN_CONFIG override). Production never sets it.
   const REAP_INTERVAL_MS = Number(process.env.WAKEMAN_REAP_INTERVAL_MS) || 30_000;
   setInterval(reapIdle, REAP_INTERVAL_MS).unref?.();
+  setInterval(recheckConflicts, REAP_INTERVAL_MS).unref?.();
   opened = readOpened(OPENED_PATH);
   askForGuardedFolders();
   sweepViewables();
